@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shard-split-cutover-validator"
+version = "1.0.0"
+description = "Deterministic validator for safe online range-shard split cutover with monotonic topology, fencing, idempotent replay and rollback merge."
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+
+[project.scripts]
+shard-split-validator = "shard_split_validator.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["shard_split_validator*"]
+
+[tool.unittest]
+start-dir = "tests"
+pattern = "test_*.py"
