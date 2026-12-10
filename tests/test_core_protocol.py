@@ -13,6 +13,7 @@ from shard_split_validator.model import (
 from shard_split_validator.storage import CommitRecord, ShardStore
 from shard_split_validator.topology import Route, Topology, TopologyAuthority, TopologyCache
 from shard_split_validator.verifier import verify_final_state
+from shard_split_validator.verifier import verify_snapshot_at
 
 
 class RangeAndTopologyTests(unittest.TestCase):
@@ -166,6 +167,46 @@ class FencedCutoverTests(unittest.TestCase):
         self.assertEqual(cluster.migration_queue.total_enqueued, before)
         verification = verify_final_state(cluster)
         self.assertTrue(verification["ok"], msg=verification)
+
+    def test_cutover_waits_for_barrier_before_publishing_topology(self):
+        config = CutoverConfig(
+            replication_lag_ms=5000,
+            replication_jitter_ms=0,
+            catchup_step_ms=100,
+            catchup_timeout_ms=20000,
+            parent_retention_ms=0,
+        )
+        cluster = SafeSplitCluster(config, seed=2, clock=LogicalClock(0))
+        cluster.start_split(now_ms=10)
+        cluster.take_snapshot(now_ms=20)
+        record = cluster.submit_transaction(
+            Transaction(
+                "BARRIER-PRE-CUT",
+                [
+                    Mutation("key-000100", "left-barrier"),
+                    Mutation("key-006100", "right-barrier"),
+                ],
+                created_at_ms=100,
+            ),
+            now_ms=100,
+        )
+        self.assertEqual(cluster.migration_queue.pending_count, 1)
+
+        topology = cluster.cutover(now_ms=200)
+
+        self.assertEqual(cluster.split.cutover_lsn, record.lsn)
+        self.assertEqual(cluster.clock.now(), 5100)
+        self.assertEqual(cluster.migration_queue.pending_count, 0)
+        self.assertTrue(cluster.dual_writes.all_applied(cluster.split.split_id))
+        snapshot = verify_snapshot_at(
+            cluster,
+            cluster.split.cutover_lsn,
+            topology,
+            "immediate-cutover-barrier",
+        )
+        self.assertTrue(snapshot["ok"], msg=snapshot)
+        final = verify_final_state(cluster)
+        self.assertTrue(final["ok"], msg=final)
 
 
 if __name__ == "__main__":

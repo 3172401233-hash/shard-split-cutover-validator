@@ -12,6 +12,7 @@ from .model import (
     LogicalClock,
     Mutation,
     ResourceLimitExceeded,
+    SnapshotNotReadyError,
     SplitPhase,
     Transaction,
     GenerationState,
@@ -446,6 +447,10 @@ class SafeSplitCluster:
         now = self.now_ms() if now_ms is None else now_ms
         self.split.phase = SplitPhase.CUTTING_OVER
         cutover_lsn = self.commit_log.max_lsn
+        if not self.wait_catchup():
+            raise SnapshotNotReadyError(
+                f"cutover barrier LSN {cutover_lsn} has not been replicated to children"
+            )
         version = self.authority.current.version + 1
         left_range, right_range = self.config.child_ranges()
         left = self.stores[self.split.left_generation_id]

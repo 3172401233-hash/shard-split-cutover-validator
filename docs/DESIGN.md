@@ -39,8 +39,8 @@ PLANNED
   -> SNAPSHOTTING        # 在全局 commit LSN 上复制一致快照
   -> MIRRORING           # 父分片继续提交；WAL/CDC 事件进入有界迁移队列
   -> CATCHING_UP         # 泵取延迟事件，等待 dual-write 记录全部 APPLIED
-  -> CUTTING_OVER        # 发布 v+1 split topology；父分片 fence 到新版本
-  -> CUTOVER_COMMITTED   # 等待 cutover_lsn 之前的事件全部回放
+  -> CUTTING_OVER        # 先确认 cutover barrier 已追平，再发布 v+1 topology 并 fence
+  -> CUTOVER_COMMITTED   # 发布后校验 barrier 快照；退役前再次等待队列排空
   -> RETIRED             # 保留 WAL/回滚记录超过保留期后关闭父分片
   -> COMPLETED
 ```
@@ -51,9 +51,10 @@ PLANNED
 2. 业务事务先在权威父分片提交并写入 `GlobalCommitLog`/WAL，获得全局 LSN；只有提交成功后客户端才收到确认。
 3. 迁移事件从已提交事务派生，而不是依赖客户端“双写成功”。即使队列暂时积压，也可从 WAL 重建。
 4. `cutover_lsn = cutover 时刻的最大全局 LSN`。
-5. 原子发布 split topology 与 fence 旧父分片使用同一个版本号。
-6. 切换后关闭 CDC 镜像入口；新写入直接按新拓扑进入子分片，不会重复进入迁移队列。
-7. 只有 `cutover_lsn` 前的迁移事件和双写状态全部完成，才允许校验和退役父分片。
+5. 发布前执行 barrier catch-up：`cutover_lsn` 对应的迁移事件全部回放，且该 split 的 dual-write 记录均为 `APPLIED`；否则切换失败并保留原拓扑。
+6. 原子发布 split topology 与 fence 旧父分片使用同一个版本号；发布返回后立即用 `verify_snapshot_at(cutover_lsn, new_topology)` 校验完整快照。
+7. 切换后关闭 CDC 镜像入口；新写入直接按新拓扑进入子分片，不会重复进入迁移队列。
+8. 父分片退役前再次等待队列排空，并检查父 WAL 最后 LSN 不超过切换屏障；超过保留期后才关闭。
 
 ## 4. 跨分片事务与幂等
 
@@ -140,7 +141,7 @@ PLANNED
 - 路由基础派发/框架基线 `route_base_us=20µs`，两个平面相同；
 - 写入持久化/网络基础 `write_base_us=250µs`，两个平面相同。
 
-完整 4 种子运行的门禁结果为：路由 P99 模型比值约 `0.996`（要求增加不超过 15%），写入吞吐模型比值约 `0.960`（要求不低于基线 75%）。原始安全路径包含迁移队列、双写台账和预算记账，因此进程内原始速率低于极简基线；这正是生产实现应通过异步 CDC、批量提交和紧凑状态进一步优化的部分。
+一次最终 4 种子复跑的门禁结果为：路由 P99 模型比值约 `0.997`（要求增加不超过 15%），写入吞吐模型比值约 `0.944`（要求不低于基线 75%）；同机多任务竞争时写入模型比值曾降至约 `0.83`，仍通过门禁。原始安全路径包含屏障等待、迁移队列、双写台账和预算记账，因此进程内原始速率低于极简基线；这正是生产实现应通过异步 CDC、批量提交和紧凑状态进一步优化的部分。
 
 ## 9. 故障剧本
 

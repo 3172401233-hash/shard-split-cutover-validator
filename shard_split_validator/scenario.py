@@ -87,13 +87,20 @@ def run_happy_path(seed: int, config: Optional[CutoverConfig] = None) -> Dict[st
 
     cutover_done = False
     stale_attempts: List[Dict[str, Any]] = []
+    immediate_cutover_snapshot: Optional[Dict[str, Any]] = None
     for index, transaction in enumerate(plan.all_transactions):
         cluster.clock.set(max(cluster.now_ms(), transaction.created_at_ms))
         cluster.pump_migration()
         if not cutover_done and transaction.created_at_ms >= cfg.cutover_at_ms:
             cluster.pump_migration()
-            cluster.cutover(cfg.cutover_at_ms)
+            cutover_topology = cluster.cutover(cfg.cutover_at_ms)
             cutover_done = True
+            immediate_cutover_snapshot = verify_snapshot_at(
+                cluster,
+                cluster.split.cutover_lsn,
+                cutover_topology,
+                "immediate-cutover-barrier",
+            )
         if cutover_done and index % 71 == 0:
             stale_cache = TopologyCache(cluster.authority, cluster.authority.version_for(1))
             _, retried = cluster.submit_with_stale_cache(transaction, stale_cache)
@@ -118,10 +125,12 @@ def run_happy_path(seed: int, config: Optional[CutoverConfig] = None) -> Dict[st
     timing = _timing_report(cluster)
 
     snapshot_ok = cutover_snapshot["ok"] and all(item["ok"] for item in sample_snapshots)
+    immediate_ok = bool(immediate_cutover_snapshot and immediate_cutover_snapshot["ok"])
     stale_ok = all(item["ok"] for item in [stale_probe]) and all(item["retried_after_fence"] for item in stale_attempts)
     passed = bool(
         cutover_done
         and caught_up
+        and immediate_ok
         and snapshot_ok
         and stale_ok
         and final["ok"]
@@ -134,6 +143,7 @@ def run_happy_path(seed: int, config: Optional[CutoverConfig] = None) -> Dict[st
         "snapshot_manifest": snapshot_manifest,
         "catch_up_complete": caught_up,
         "cutover_snapshot": cutover_snapshot,
+        "immediate_cutover_snapshot": immediate_cutover_snapshot,
         "sample_snapshot_count": len(sample_snapshots),
         "sample_snapshots_ok": all(item["ok"] for item in sample_snapshots),
         "stale_attempts": stale_attempts,
@@ -215,13 +225,20 @@ def run_rollback_after_cutover(seed: int, config: Optional[CutoverConfig] = None
 
     cutover_done = False
     stale_attempts: List[Dict[str, Any]] = []
+    immediate_cutover_snapshot: Optional[Dict[str, Any]] = None
     for index, transaction in enumerate(plan.all_transactions):
         cluster.clock.set(max(cluster.now_ms(), transaction.created_at_ms))
         cluster.pump_migration()
         if not cutover_done and transaction.created_at_ms >= cfg.cutover_at_ms:
             cluster.pump_migration()
-            cluster.cutover(cfg.cutover_at_ms)
+            cutover_topology = cluster.cutover(cfg.cutover_at_ms)
             cutover_done = True
+            immediate_cutover_snapshot = verify_snapshot_at(
+                cluster,
+                cluster.split.cutover_lsn,
+                cutover_topology,
+                "immediate-cutover-barrier",
+            )
         if cutover_done and index % 61 == 0:
             stale_cache = TopologyCache(cluster.authority, cluster.authority.version_for(1))
             _, retried = cluster.submit_with_stale_cache(transaction, stale_cache)
@@ -270,6 +287,7 @@ def run_rollback_after_cutover(seed: int, config: Optional[CutoverConfig] = None
         cutover_done
         and caught_up_before_retire
         and parent_closed
+        and bool(immediate_cutover_snapshot and immediate_cutover_snapshot["ok"])
         and rollback_topology.kind == "rollback-merged-single"
         and barrier_snapshot["ok"]
         and cutover_lsn_snapshot["ok"]
@@ -286,6 +304,7 @@ def run_rollback_after_cutover(seed: int, config: Optional[CutoverConfig] = None
         "rollback_topology_version": rollback_topology.version,
         "rollback_detail": rollback_record.detail if rollback_record else {},
         "cutover_snapshot": cutover_snapshot_before_rollback,
+        "immediate_cutover_snapshot": immediate_cutover_snapshot,
         "barrier_snapshot": barrier_snapshot,
         "cutover_lsn_snapshot_after_merge": cutover_lsn_snapshot,
         "post_rollback_transactions": post_rollback_transactions,
